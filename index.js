@@ -272,24 +272,26 @@
 
 /* jshint esversion: 8 */
 const filename = 'twitter_{user-name}(@{user-id})_{date-time}_{status-id}_{file-type}'
+const invalid_chars = { '\\': '＼', '/': '／', '|': '｜', '<': '＜', '>': '＞', ':': '：', '*': '＊', '?': '？', '"': '＂', '\u200b': '', '\u200c': '', '\u200d': '', '\u2060': '', '\ufeff': '', '🔞': '' }
 const TMD = (function () {
-    let lang, host, history, show_sensitive, is_tweetdeck
+    let lang, host, history, is_tweetdeck
     return {
-        init: async function () {
+        init: function () {
             GM_registerMenuCommand((this.language[navigator.language] || this.language.en).settings, this.settings)
             GM_registerMenuCommand('Export History (Markdown)', async () => this.exportHistory())
             lang = this.language[document.querySelector('html').lang] || this.language.en
             host = location.hostname
             is_tweetdeck = host.indexOf('tweetdeck') >= 0
-            history = this.storage_obsolete()
-            if (history.length) {
-                this.storage(history)
+            const oldHistory = this.storage_obsolete()
+            if (oldHistory.length) {
+                this.storage(oldHistory)
                 this.storage_obsolete(true)
-            } else history = await this.storage()
-            show_sensitive = GM_getValue('show_sensitive', false)
-            document.head.insertAdjacentHTML('beforeend', '<style>' + this.css + (show_sensitive ? this.css_ss : '') + '</style>')
+            }
+            history = this.storage()
+            document.head.insertAdjacentHTML('beforeend', '<style>' + this.css + '</style>')
             let observer = new MutationObserver(ms => ms.forEach(m => m.addedNodes.forEach(node => this.detect(node))))
             observer.observe(document.body, { childList: true, subtree: true })
+            this.detect(document.body)
         },
         exportHistory: async function () {
             try {
@@ -298,40 +300,49 @@ const TMD = (function () {
                     return
                 }
                 const markdownContent = '# Twitter/X Media Downloader history\n\n' +
-                    (await Promise.all(history.map(id => this.generateMarkdown(id)))).join('\n')
+                    (await Promise.all(history.map(id =>
+                        this.generateMarkdown(id).catch(() => this.generateMarkdown(id, false))
+                    ))).join('\n')
                 const blob = new Blob([markdownContent], { type: 'text/markdown;charset=utf-8' })
                 const link = document.createElement('a')
                 link.href = URL.createObjectURL(blob)
                 link.download = `twitter_download_history_(${history.length}).md`
                 document.body.appendChild(link)
-                link.click()
-                document.body.removeChild(link)
-                URL.revokeObjectURL(link.href)
+                try {
+                    link.click()
+                } finally {
+                    setTimeout(() => {
+                        link.remove()
+                        URL.revokeObjectURL(link.href)
+                    }, 100)
+                }
             } catch (error) {
                 console.error('An error occurred while exporting Markdown history:', error)
                 alert('An error occurred while exporting Markdown history, please check the console for details.')
             }
         },
         generateMarkdown: async function (tweet_id, fetch = true) {
-            if (!fetch) return `[Tweet] - ${tweet_id} (https://x.com/i/web/status/${tweet_id})`
+            if (!fetch) return `[Tweet ${tweet_id}](https://x.com/i/web/status/${tweet_id})\n`
             let json = await this.fetchJson(tweet_id)
-            let tweet = json.quoted_status_result?.result?.legacy?.media
-                || json.quoted_status_result?.result?.legacy
-                || json.legacy
-            let user = json.core.user_results.result.legacy
+            let quoted = this.quotedTweet(json)
+            let post = quoted?.legacy ? quoted : json
+            let tweet = post.legacy
+            let user = this.tweetUser(post)
             let user_name = user.name.replace(/([\\/|*?:"\u200b-\u200d\u2060\ufeff]|🔞)/g, v => invalid_chars[v])
             let full_text = tweet.full_text.split('\n').join(' ').replace(/\s*https:\/\/t\.co\/\w+/g, '').replace(/[\\/|<>*?:"\u200b-\u200d\u2060\ufeff]/g, v => invalid_chars[v])
             return `[${user_name} (@${user.screen_name})](https://x.com/i/web/status/${tweet_id})\n>  ${full_text}\n`
         },
         detect: function (node) {
-            let article = node.tagName == 'ARTICLE' && node || node.tagName == 'DIV' && (node.querySelector('article') || node.closest('article'))
+            if (node.nodeType !== 1) return
+            let article = node.closest('article')
             if (article) this.addButtonTo(article)
-            let listitems = node.tagName == 'LI' && node.getAttribute('role') == 'listitem' && [node] || node.tagName == 'DIV' && node.querySelectorAll('li[role="listitem"]')
-            if (listitems) this.addButtonToMedia(listitems)
+            node.querySelectorAll('article').forEach(article => this.addButtonTo(article))
+            let listitem = node.closest('li[role="listitem"]')
+            if (listitem) this.addButtonToMedia([listitem])
+            this.addButtonToMedia(node.querySelectorAll('li[role="listitem"]'))
         },
         addButtonTo: function (article) {
             if (article.dataset.detected) return
-            article.dataset.detected = 'true'
             let media_selector = [
                 'a[href*="/photo/1"]',
                 'div[role="progressbar"]',
@@ -342,40 +353,40 @@ const TMD = (function () {
                 'div[aria-labelledby]>div:first-child>div[role="button"][tabindex="0"]' //for audio (experimental)
             ]
             let media = article.querySelector(media_selector.join(','))
-            let current_tweet_id = document.location.href.includes('/status/')
-                ? document.location.href.split('/status/').pop().split('/').shift()
-                : undefined
+            let imgs = article.querySelectorAll('a[href*="/photo/"]')
+            if (!media && imgs.length <= 1) return
+            let status_link = article.querySelector('a[href*="/status/"] time')?.closest('a')
+                || article.querySelector('a[href*="/status/"]')
+            let status_id = this.statusId(status_link?.href)
+            if (!status_id && article === document.querySelector('article')) {
+                status_id = this.statusId(location.pathname)
+            }
+            if (!status_id) return
+            let is_exist = history.includes(status_id)
             if (media) {
-                let status_id = current_tweet_id || article.querySelector('a[href*="/status/"]').href.split('/status/').pop().split('/').shift()
                 let btn_group = article.querySelector('div[role="group"]:last-of-type, ul.tweet-actions, ul.tweet-detail-actions')
-                let btn_share = Array.from(btn_group.querySelectorAll(':scope>div>div, li.tweet-action-item>a, li.tweet-detail-action-item>a')).pop().parentNode
+                let btn_share = Array.from(btn_group?.querySelectorAll(':scope>div>div, li.tweet-action-item>a, li.tweet-detail-action-item>a') || []).pop()?.parentNode
+                if (!btn_share) return
                 let btn_down = btn_share.cloneNode(true)
-                btn_down.querySelector('button').removeAttribute('disabled')
+                btn_down.querySelector('button')?.removeAttribute('disabled')
                 if (is_tweetdeck) {
                     btn_down.firstElementChild.innerHTML = '<svg viewBox="0 0 24 24" style="width: 18px; height: 18px;">' + this.svg + '</svg>'
                     btn_down.firstElementChild.removeAttribute('rel')
                     btn_down.classList.replace('pull-left', 'pull-right')
                 } else {
-                    btn_down.querySelector('svg').innerHTML = this.svg
+                    let svg = btn_down.querySelector('svg')
+                    if (!svg) return
+                    svg.innerHTML = this.svg
                 }
-                let is_exist = history.indexOf(status_id) >= 0
                 this.status(btn_down, 'tmd-down')
                 this.status(btn_down, is_exist ? 'completed' : 'download', is_exist ? lang.completed : lang.download)
                 btn_group.insertBefore(btn_down, btn_share.nextSibling)
-                btn_down.onclick = () => this.click(btn_down, status_id, is_exist)
-                if (show_sensitive) {
-                    let btn_show = article.querySelector('div[aria-labelledby] div[role="button"][tabindex="0"]:not([data-testid]) > div[dir] > span > span')
-                    if (btn_show) btn_show.click()
-                }
+                btn_down.onclick = () => this.click(btn_down, status_id)
             }
-            let imgs = article.querySelectorAll('a[href*="/photo/"]')
             if (imgs.length > 1) {
-                let status_id = current_tweet_id || article.querySelector('a[href*="/status/"]').href.split('/status/').pop().split('/').shift()
-                let btn_group = article.querySelector('div[role="group"]:last-of-type')
-                let btn_share = Array.from(btn_group.querySelectorAll(':scope>div>div')).pop().parentNode
                 imgs.forEach(img => {
-                    let index = img.href.split('/status/').pop().split('/').pop()
-                    let is_exist = history.indexOf(status_id) >= 0
+                    let index = img.href.match(/\/photo\/(\d+)(?=[/?#]|$)/)?.[1]
+                    if (!index) return
                     let btn_down = document.createElement('div')
                     btn_down.innerHTML = '<div><div><svg viewBox="0 0 24 24" style="width: 18px; height: 18px;">' + this.svg + '</svg></div></div>'
                     btn_down.classList.add('tmd-down', 'tmd-img')
@@ -383,23 +394,28 @@ const TMD = (function () {
                     img.parentNode.appendChild(btn_down)
                     btn_down.onclick = e => {
                         e.preventDefault()
-                        this.click(btn_down, status_id, is_exist, index)
+                        this.click(btn_down, status_id, index)
                     }
                 })
             }
+            article.dataset.detected = 'true'
+        },
+        statusId: function (url) {
+            return url?.match(/\/status\/(\d+)(?=[/?#]|$)/)?.[1]
         },
         addButtonToMedia: function (listitems) {
             listitems.forEach(li => {
                 if (li.dataset.detected) return
+                let status_id = this.statusId(li.querySelector('a[href*="/status/"]')?.href)
+                if (!status_id) return
                 li.dataset.detected = 'true'
-                let status_id = li.querySelector('a[href*="/status/"]').href.split('/status/').pop().split('/').shift()
                 let is_exist = history.indexOf(status_id) >= 0
                 let btn_down = document.createElement('div')
                 btn_down.innerHTML = '<div><div><svg viewBox="0 0 24 24" style="width: 18px; height: 18px;">' + this.svg + '</svg></div></div>'
                 btn_down.classList.add('tmd-down', 'tmd-media')
                 this.status(btn_down, is_exist ? 'completed' : 'download', is_exist ? lang.completed : lang.download)
                 li.appendChild(btn_down)
-                btn_down.onclick = () => this.click(btn_down, status_id, is_exist)
+                btn_down.onclick = () => this.click(btn_down, status_id)
             })
         },
         selectTweetDialog: function (originalUser, quotedUser) {
@@ -533,232 +549,165 @@ const TMD = (function () {
                 })
             })
         },
-        click: async function (btn, status_id, is_exist, index) {
+        quotedTweet: function (post) {
+            const result = post.quoted_status_result?.result
+            return result?.tweet ?? result
+        },
+        tweetUser: function (post) {
+            const result = post.core?.user_results?.result
+            return {
+                name: result?.legacy?.name ?? result?.core?.name ?? '',
+                screen_name: result?.legacy?.screen_name ?? result?.core?.screen_name ?? ''
+            }
+        },
+        tweetMedia: function (post) {
+            const tweet = post?.legacy
+            if (Array.isArray(tweet?.extended_entities?.media) && tweet.extended_entities.media.length) {
+                return tweet.extended_entities.media
+            }
+            return Array.isArray(tweet?.media) ? tweet.media : []
+        },
+        click: async function (btn, status_id, index) {
             if (btn.classList.contains('loading')) return
             this.status(btn, 'loading')
-            let out = (await GM_getValue('filename', filename)).split('\n').join('')
-            let save_history = await GM_getValue('save_history', true)
-            let json = await this.fetchJson(status_id)
-
-            // 检查是否存在引用推文
-            let hasQuotedMedia = json.quoted_status_result?.result?.legacy?.media ||
-                json.quoted_status_result?.result?.legacy?.extended_entities?.media
-
-            let tweet
-            let user
-            if (hasQuotedMedia) {
-                // 存在引用媒体，需要用户选择
-                let originalUser = `${json.core?.user_results?.result?.legacy?.name} @${json.core?.user_results?.result?.legacy?.screen_name}`
-                let quotedUser = `${json.quoted_status_result?.result?.core?.user_results?.result?.legacy?.name} @${json.quoted_status_result?.result?.core?.user_results?.result?.legacy?.screen_name}`
-
-                let choice = await this.selectTweetDialog(originalUser, quotedUser)
-                if (!choice) {
-                    this.status(btn, 'download', lang.download)
-                    return // 用户取消选择
+            try {
+                const out = GM_getValue('filename', filename).split('\n').join('')
+                const save_history = GM_getValue('save_history', true)
+                const original = await this.fetchJson(status_id)
+                const quoted = this.quotedTweet(original)
+                let post = original
+                if (this.tweetMedia(quoted).length) {
+                    const originalUser = this.tweetUser(original)
+                    const quotedUser = this.tweetUser(quoted)
+                    const choice = await this.selectTweetDialog(
+                        `${originalUser.name} @${originalUser.screen_name}`,
+                        `${quotedUser.name} @${quotedUser.screen_name}`
+                    )
+                    if (!choice) {
+                        this.status(btn, 'download', lang.download)
+                        return
+                    }
+                    if (choice === 'quoted') post = quoted
                 }
 
-                if (choice === 'quoted') {
-                    // 使用引用推文
-                    tweet = json.quoted_status_result.result.legacy
-                    user = json.quoted_status_result.result.core.user_results.result.legacy
-                } else {
-                    // 使用原始推文
-                    tweet = json.legacy
-                    user = json.core.user_results.result.legacy
+                let medias = this.tweetMedia(post)
+                if (index !== undefined) {
+                    const media = medias[Number(index) - 1]
+                    medias = media ? [media] : []
                 }
-            } else {
-                // 没有引用媒体，直接使用原始推文
-                tweet = json.legacy
-                user = json.core.user_results.result.legacy
-            }
+                if (!medias.length) throw new Error('MEDIA_NOT_FOUND')
 
-            let invalid_chars = { '\\': '＼', '\/': '／', '\|': '｜', '<': '＜', '>': '＞', ':': '：', '*': '＊', '?': '？', '"': '＂', '\u200b': '', '\u200c': '', '\u200d': '', '\u2060': '', '\ufeff': '', '🔞': '' }
-            let datetime = out.match(/\{date-time(-local)?:[^{}]+\}/) ? out.match(/\{date-time(?:-local)?:([^{}]+)\}/)[1].replace(/[\\/|<>*?:"]/g, v => invalid_chars[v]) : 'YYYYMMDD-hhmmss'
-            let info = {}
-            info['status-id'] = status_id
-            info['user-name'] = user.name.replace(/([\\/|*?:"\u200b-\u200d\u2060\ufeff]|🔞)/g, v => invalid_chars[v])
-            info['user-id'] = user.screen_name
-            info['date-time'] = this.formatDate(tweet.created_at, datetime)
-            info['date-time-local'] = this.formatDate(tweet.created_at, datetime, true)
-            info['full-text'] = tweet.full_text.split('\n').join(' ').replace(/\s*https:\/\/t\.co\/\w+/g, '').replace(/[\\/|<>*?:"\u200b-\u200d\u2060\ufeff]/g, v => invalid_chars[v])
-            let medias = tweet.extended_entities && tweet.extended_entities.media
-            if (json?.card) {
-                this.status(btn, 'failed', 'This tweet contains a link, which is not supported by this script.')
-                return
-            }
-            if (!Array.isArray(medias)) {
-                this.status(btn, 'failed', 'MEDIA_NOT_FOUND')
-                return
-            }
-            if (index) medias = [medias[index - 1]]
-            if (medias.length > 0) {
-                let tasks = medias.map((media, i) => {
-                    info.url = media.type == 'photo' ? media.media_url_https + ':orig' : media.video_info.variants.filter(n => n.content_type == 'video/mp4').sort((a, b) => b.bitrate - a.bitrate)[0].url
-                    info.file = info.url.split('/').pop().split(/[:?]/).shift()
-                    info['file-name'] = info.file.split('.').shift()
-                    info['file-ext'] = info.file.split('.').pop();
-                    info['file-type'] = media.type.replace('animated_', '')
-                    info.out = (out.replace(/\.?\{file-ext\}/, '') + ((medias.length > 1 || index) && !out.match('{file-name}') ? '-' + (index ? index - 1 : i) : '') + '.{file-ext}').replace(/\{([^{}:]+)(:[^{}]+)?\}/g, (match, name) => info[name])
-                    return { url: info.url, name: info.out }
+                const tweet = post.legacy
+                const user = this.tweetUser(post)
+                const datetime = out.match(/\{date-time(?:-local)?:([^{}]+)\}/)?.[1]
+                    ?.replace(/[\\/|<>*?:"]/g, v => invalid_chars[v]) ?? 'YYYYMMDD-hhmmss'
+                const info = {
+                    'status-id': status_id,
+                    'user-name': user.name.replace(/([\\/|*?:"\u200b-\u200d\u2060\ufeff]|🔞)/g, v => invalid_chars[v]),
+                    'user-id': user.screen_name,
+                    'date-time': this.formatDate(tweet.created_at, datetime),
+                    'date-time-local': this.formatDate(tweet.created_at, datetime, true),
+                    'full-text': (tweet.full_text ?? '').split('\n').join(' ').replace(/\s*https:\/\/t\.co\/\w+/g, '').replace(/[\\/|<>*?:"\u200b-\u200d\u2060\ufeff]/g, v => invalid_chars[v])
+                }
+                const tasks = medias.map((media, i) => {
+                    const url = media.type === 'photo'
+                        ? media.media_url_https && media.media_url_https + ':orig'
+                        : media.video_info?.variants?.filter(variant => variant.content_type === 'video/mp4' && variant.url)
+                            .sort((a, b) => (b.bitrate ?? 0) - (a.bitrate ?? 0))[0]?.url
+                    if (!url) throw new Error('MEDIA_URL_NOT_FOUND')
+                    const file = url.split('/').pop().split(/[:?]/).shift()
+                    const suffix = (medias.length > 1 || index !== undefined) && !out.includes('{file-name}')
+                        ? '-' + (index === undefined ? i : Number(index) - 1)
+                        : ''
+                    const values = {
+                        ...info,
+                        url,
+                        file,
+                        'file-name': file.split('.').shift(),
+                        'file-ext': file.split('.').pop(),
+                        'file-type': media.type.replace('animated_', '')
+                    }
+                    const name = (out.replace(/\.?\{file-ext\}/, '') + suffix + '.{file-ext}')
+                        .replace(/\{([^{}:]+)(:[^{}]+)?\}/g, (_, key) => values[key])
+                    return { url, name }
                 })
-                this.downloader.add(tasks, btn, save_history, is_exist, status_id, GM_getValue('enable_packaging', true))
-            } else {
-                this.status(btn, 'failed', 'MEDIA_NOT_FOUND')
+                await this.downloader.add(tasks, GM_getValue('enable_packaging', true))
+                if (save_history) history = this.storage(status_id)
+                this.status(btn, 'completed', lang.completed)
+            } catch (error) {
+                this.status(btn, 'failed', error?.message || 'Download failed')
             }
-        }, downloader: (function () {
-            let tasks = [], thread = 0, failed = 0, notifier, has_failed = false
+        },
+        downloader: (function () {
+            let queued = 0, thread = 0, failed = 0, notifier, has_failed = false
             return {
-                add: function (taskList, btn, save_history, is_exist, status_id, enable_packaging) {
-                    if (taskList.length > 1) {
-                        tasks.push(...taskList)
-                        this.update()
-                        if (enable_packaging) {
-                            let zip = new JSZip()
-                            let completedCount = 0
-                            taskList.forEach((task, i) => {
-                                thread++
-                                this.update()
-                                fetch(task.url)
-                                    .then(response => {
-                                        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-                                        return response.arrayBuffer()   // ← 关键修改
-                                    })
-                                    .then(buffer => {
-                                        const uint8Array = new Uint8Array(buffer)
-                                        zip.file(task.name, uint8Array);
-                                        tasks = tasks.filter(t => t.url !== task.url)
-                                        thread--
-                                        this.update()
-                                        completedCount++
-                                        if (completedCount === taskList.length) {
-                                            zip.generateAsync({ type: 'blob' }).then(content => {
-                                                const zipBlob = new Blob([content], { type: 'application/zip' })
-                                                const zipUrl = URL.createObjectURL(zipBlob)
-                                                const zipFileName = `${taskList[0].name}.zip`
-
-                                                // 检测是否为 Firefox
-                                                const isFirefox = navigator.userAgent.toLowerCase().indexOf('firefox') > -1
-
-                                                // Firefox 使用 GM_download
-                                                if (isFirefox) {
-                                                    GM_download({
-                                                        url: zipUrl,
-                                                        name: zipFileName,
-                                                        onload: () => {
-                                                            URL.revokeObjectURL(zipUrl)
-                                                            this.status(btn, 'completed', lang.completed)
-                                                            if (save_history && !is_exist) {
-                                                                history.push(status_id)
-                                                                this.storage(status_id)
-                                                            }
-                                                        },
-                                                        onerror: (err) => {
-                                                            URL.revokeObjectURL(zipUrl)
-                                                            this.status(btn, 'failed', err.details?.current || 'ZIP download failed')
-                                                        }
-                                                    })
-                                                } else {
-                                                    // Chrome / Edge / Opera 等使用传统 a.click 方式
-                                                    const a = document.createElement('a')
-                                                    a.href = zipUrl
-                                                    a.download = zipFileName
-                                                    document.body.appendChild(a)
-                                                    a.click()
-                                                    // 延迟移除，确保下载开始
-                                                    setTimeout(() => {
-                                                        document.body.removeChild(a)
-                                                        URL.revokeObjectURL(zipUrl)
-                                                    }, 100)
-                                                    this.status(btn, 'completed', lang.completed)
-                                                    if (save_history && !is_exist) {
-                                                        history.push(status_id)
-                                                        this.storage(status_id)
-                                                    }
-                                                }
-                                            }).catch(err => {
-                                                this.status(btn, 'failed', err.message)
-                                            })
-                                        }
-                                    })
-                                    .catch(error => {
-                                        failed++
-                                        tasks = tasks.filter(t => t.url !== task.url)
-                                        this.status(btn, 'failed', error.message)
-                                        this.update()
-                                    })
-                            })
-                        } else {
-                            taskList.forEach((task) => {
-                                thread++
-                                this.update()
-
-                                GM_download({
-                                    url: task.url,
-                                    name: task.name,
-                                    onload: () => {
-                                        thread--
-                                        tasks = tasks.filter(t => t.url !== task.url)
-                                        this.status(btn, 'completed', lang.completed)
-                                        if (save_history && !is_exist) {
-                                            history.push(status_id)
-                                            this.storage(status_id)
-                                        }
-                                        this.update()
-                                    },
-                                    onerror: result => {
-                                        thread--
-                                        failed++
-                                        tasks = tasks.filter(t => t.url !== task.url)
-                                        this.status(btn, 'failed', result.details.current)
-                                        this.update()
-                                    }
-                                })
-                            })
-                        }
-                    } else {
-                        tasks.push(taskList[0])
-                        thread++
-                        this.update()
-                        GM_download({
-                            url: taskList[0].url,
-                            name: taskList[0].name,
-                            onload: () => {
-                                thread--
-                                tasks = tasks.filter(t => t.url !== taskList[0].url)
-                                this.status(btn, 'completed', lang.completed)
-
-                                if (save_history && !is_exist) {
-                                    history.push(status_id)
-                                    this.storage(status_id)
+                add: async function (tasks, enable_packaging) {
+                    const zip = enable_packaging && tasks.length > 1 ? new JSZip() : null
+                    queued += tasks.length
+                    const results = await Promise.allSettled(tasks.map(task => {
+                        queued--
+                        return this.track(async () => {
+                            if (zip) {
+                                const response = await fetch(task.url)
+                                if (!response.ok) throw new Error(`HTTP ${response.status}`)
+                                zip.file(task.name, await response.arrayBuffer())
+                            } else {
+                                await this.downloadFile(task.url, task.name)
+                            }
+                        })
+                    }))
+                    const failure = results.find(result => result.status === 'rejected')
+                    if (failure) throw failure.reason
+                    if (zip) {
+                        await this.track(async () => {
+                            const blob = await zip.generateAsync({ type: 'blob' })
+                            const url = URL.createObjectURL(blob)
+                            const name = `${tasks[0].name}.zip`
+                            let link
+                            try {
+                                if (/firefox/i.test(navigator.userAgent)) {
+                                    await this.downloadFile(url, name)
+                                } else {
+                                    link = document.createElement('a')
+                                    link.href = url
+                                    link.download = name
+                                    document.body.appendChild(link)
+                                    link.click()
                                 }
-                                this.update()
-                            },
-                            onerror: result => {
-                                thread--
-                                failed++
-                                tasks = tasks.filter(t => t.url !== taskList[0].url)
-                                this.status(btn, 'failed', result.details.current)
-                                this.update()
+                            } finally {
+                                setTimeout(() => {
+                                    link?.remove()
+                                    URL.revokeObjectURL(url)
+                                }, 100)
                             }
                         })
                     }
                 },
-                status: function (btn, css, title, style) {
-                    if (css) {
-                        btn.classList.remove('download', 'completed', 'loading', 'failed')
-                        btn.classList.add(css)
-                    }
-                    if (title) btn.title = title
-                    if (style) btn.style.cssText = style
+                downloadFile: function (url, name) {
+                    return new Promise((resolve, reject) => {
+                        GM_download({
+                            url,
+                            name,
+                            onload: resolve,
+                            onerror: result => reject(new Error(result?.details?.current || result?.statusText ||
+                                (result?.status ? `HTTP ${result.status}` : 'Download failed'))),
+                            onabort: () => reject(new Error('Download aborted')),
+                            ontimeout: () => reject(new Error('Download timed out'))
+                        })
+                    })
                 },
-                storage: async function (value) {
-                    let data = await GM_getValue('download_history', [])
-                    let data_length = data.length
-                    if (value) {
-                        if (Array.isArray(value)) data = data.concat(value)
-                        else if (data.indexOf(value) < 0) data.push(value)
-                    } else return data
-                    if (data.length > data_length) GM_setValue('download_history', data)
+                track: async function (download) {
+                    thread++
+                    this.update()
+                    try {
+                        await download()
+                    } catch (error) {
+                        failed++
+                        throw error
+                    } finally {
+                        thread--
+                        this.update()
+                    }
                 },
                 update: function () {
                     if (!notifier) {
@@ -781,9 +730,9 @@ const TMD = (function () {
                         }
                     }
                     notifier.firstChild.innerText = thread
-                    notifier.firstChild.nextElementSibling.innerText = tasks.length - thread - failed
+                    notifier.firstChild.nextElementSibling.innerText = queued
                     if (failed > 0) notifier.lastChild.innerText = failed
-                    if (thread > 0 || tasks.length > 0 || failed > 0) notifier.classList.add('running')
+                    if (thread > 0 || queued > 0 || failed > 0) notifier.classList.add('running')
                     else notifier.classList.remove('running')
                 }
             }
@@ -804,7 +753,8 @@ const TMD = (function () {
                     if (tag == 'input') {
                         if (content == 'checkbox') el.type = content
                         else el.value = content
-                    } else el.innerHTML = content
+                    } else if (tag === 'textarea') el.value = content
+                    else el.innerHTML = content
                 }
                 if (css) css.split(' ').forEach(c => el.classList.add(c))
                 parent.appendChild(el)
@@ -833,13 +783,6 @@ const TMD = (function () {
                     history = []
                     GM_setValue('download_history', [])
                 }
-            }
-            let show_sensitive_label = $element(options, 'label', 'display: block; margin: 10px;', lang.dialog.show_sensitive)
-            let show_sensitive_input = $element(show_sensitive_label, 'input', 'float: left;', 'checkbox')
-            show_sensitive_input.checked = await GM_getValue('show_sensitive', false)
-            show_sensitive_input.onchange = () => {
-                show_sensitive = show_sensitive_input.checked
-                GM_setValue('show_sensitive', show_sensitive)
             }
             let show_enable_packaging = $element(options, 'label', 'display: block; margin: 10px;', lang.enable_packaging)
             let show_enable_packaging_input = $element(show_enable_packaging, 'input', 'float: left;', 'checkbox')
@@ -929,13 +872,17 @@ const TMD = (function () {
             let headers = {
                 'authorization': 'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA',
                 'x-twitter-active-user': 'yes',
-                'x-twitter-client-language': cookies.lang,
-                'x-csrf-token': cookies.ct0
+                'x-twitter-client-language': cookies.lang || document.documentElement.lang || 'en'
             }
-            if (cookies.ct0.length == 32) headers['x-guest-token'] = cookies.gt
-            let tweet_detail = await fetch(url, { headers: headers }).then(result => result.json())
-            let tweet_result = tweet_detail.data.tweetResult.result
-            return tweet_result.tweet || tweet_result
+            if (cookies.ct0) headers['x-csrf-token'] = cookies.ct0
+            if (cookies.gt && (!cookies.ct0 || cookies.ct0.length === 32)) headers['x-guest-token'] = cookies.gt
+            const response = await fetch(url, { headers })
+            if (!response.ok) throw new Error(`Tweet lookup failed (HTTP ${response.status})`)
+            const detail = await response.json()
+            const result = detail.data?.tweetResult?.result
+            const post = result?.tweet ?? result
+            if (!post?.legacy) throw new Error('TWEET_NOT_FOUND')
+            return post
         },
         getCookie: function (name) {
             let cookies = {}
@@ -946,19 +893,26 @@ const TMD = (function () {
             })
             return name ? cookies[name] : cookies
         },
-        storage: async function (value) {
-            let data = await GM_getValue('download_history', [])
-            let data_length = data.length
-            if (value) {
-                if (Array.isArray(value)) data = data.concat(value)
-                else if (data.indexOf(value) < 0) data.push(value)
-            } else return data
-            if (data.length > data_length) GM_setValue('download_history', data)
+        storage: function (value) {
+            const data = GM_getValue('download_history', [])
+            if (value === undefined) return data
+            const updated = [...new Set(data.concat(value))]
+            if (updated.length !== data.length || updated.some((id, i) => id !== data[i])) {
+                GM_setValue('download_history', updated)
+            }
+            return updated
         },
         storage_obsolete: function (is_remove) {
-            let data = JSON.parse(localStorage.getItem('history') || '[]')
-            if (is_remove) localStorage.removeItem('history')
-            else return data
+            if (is_remove) {
+                localStorage.removeItem('history')
+                return
+            }
+            try {
+                const data = JSON.parse(localStorage.getItem('history'))
+                return Array.isArray(data) ? data : []
+            } catch {
+                return []
+            }
         },
         formatDate: function (i, o, tz) {
             let d = new Date(i)
@@ -980,10 +934,10 @@ const TMD = (function () {
         },
 
         language: {
-            en: { download: 'Download', completed: 'Download Completed', settings: 'Settings', dialog: { title: 'Download Settings', save: 'Save', save_history: 'Remember download history', clear_history: '(Clear)', clear_confirm: 'Clear download history?', show_sensitive: 'Always show sensitive content', pattern: 'File Name Pattern' }, enable_packaging: 'Package multiple files into a ZIP', original: 'Original Tweet', quote: 'Quoted Tweet', cancel: 'Cancel', choose: 'Select media to download' },
-            ja: { download: 'ダウンロード', completed: 'ダウンロード完了', settings: '設定', dialog: { title: 'ダウンロード設定', save: '保存', save_history: 'ダウンロード履歴を保存する', clear_history: '(クリア)', clear_confirm: 'ダウンロード履歴を削除する？', show_sensitive: 'センシティブな内容を常に表示する', pattern: 'ファイル名パターン' }, enable_packaging: '複数ファイルを ZIP にパッケージ化する', original: '元のツイート', quote: '引用ツイート', cancel: 'キャンセル', choose: 'メディアを選択' },
-            zh: { download: '下载', completed: '下载完成', settings: '设置', dialog: { title: '下载设置', save: '保存', save_history: '保存下载记录', clear_history: '(清除)', clear_confirm: '确认要清除下载记录？', show_sensitive: '自动显示敏感的内容', pattern: '文件名格式' }, enable_packaging: '多文件打包成 ZIP', original: '原始推文', quote: '引用推文', cancel: '取消', choose: '选择要下载的媒体' },
-            'zh-Hant': { download: '下載', completed: '下載完成', settings: '設置', dialog: { title: '下載設置', save: '保存', save_history: '保存下載記錄', clear_history: '(清除)', clear_confirm: '確認要清除下載記錄？', show_sensitive: '自動顯示敏感的内容', pattern: '文件名規則' }, enable_packaging: '多文件打包成 ZIP', original: '原始推文', quote: '引用推文', cancel: '取消', choose: '選擇要下載的媒體' }
+            en: { download: 'Download', completed: 'Download Completed', settings: 'Settings', dialog: { title: 'Download Settings', save: 'Save', save_history: 'Remember download history', clear_history: '(Clear)', clear_confirm: 'Clear download history?', pattern: 'File Name Pattern' }, enable_packaging: 'Package multiple files into a ZIP', original: 'Original Tweet', quote: 'Quoted Tweet', cancel: 'Cancel', choose: 'Select media to download' },
+            ja: { download: 'ダウンロード', completed: 'ダウンロード完了', settings: '設定', dialog: { title: 'ダウンロード設定', save: '保存', save_history: 'ダウンロード履歴を保存する', clear_history: '(クリア)', clear_confirm: 'ダウンロード履歴を削除する？', pattern: 'ファイル名パターン' }, enable_packaging: '複数ファイルを ZIP にパッケージ化する', original: '元のツイート', quote: '引用ツイート', cancel: 'キャンセル', choose: 'メディアを選択' },
+            zh: { download: '下载', completed: '下载完成', settings: '设置', dialog: { title: '下载设置', save: '保存', save_history: '保存下载记录', clear_history: '(清除)', clear_confirm: '确认要清除下载记录？', pattern: '文件名格式' }, enable_packaging: '多文件打包成 ZIP', original: '原始推文', quote: '引用推文', cancel: '取消', choose: '选择要下载的媒体' },
+            'zh-Hant': { download: '下載', completed: '下載完成', settings: '設置', dialog: { title: '下載設置', save: '保存', save_history: '保存下載記錄', clear_history: '(清除)', clear_confirm: '確認要清除下載記錄？', pattern: '文件名規則' }, enable_packaging: '多文件打包成 ZIP', original: '原始推文', quote: '引用推文', cancel: '取消', choose: '選擇要下載的媒體' }
         },
         css: `
 .tmd-down {margin-left: 12px; order: 99;}
@@ -1021,11 +975,6 @@ const TMD = (function () {
 .tmd-down.tmd-img:hover > div > div {color: rgba(29, 161, 242, 1.0);}
 :hover > .tmd-down.tmd-img, .tmd-img.loading, .tmd-img.completed, .tmd-img.failed {display: block !important;}
 .tweet-detail-action-item {width: 20% !important;}
-`,
-        css_ss: `
-/* show sensitive in media tab */
-li[role="listitem"]>div>div>div>div:not(:last-child) {filter: none;}
-li[role="listitem"]>div>div>div>div+div:last-child {display: none;}
 `,
         svg: `
 <g class="download"><path d="M3,14 v5 q0,2 2,2 h14 q2,0 2,-2 v-5 M7,10 l4,4 q1,1 2,0 l4,-4 M12,3 v11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" /></g>
