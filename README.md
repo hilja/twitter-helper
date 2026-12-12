@@ -4,10 +4,9 @@ A userscript that adds a download button next to Share on X (Twitter). Save phot
 
 ## Install
 
-1. Install [Tampermonkey](https://www.tampermonkey.net/).
-2. Copy the contents of [index.js](https://raw.githubusercontent.com/hilja/twitter-helper/main/index.js).
-3. In Tampermonkey, create a new script, replace the template with the copied code, and save.
-4. Reload [X](https://x.com/) and open a post with media.
+**[Install Twitter Helper](https://raw.githubusercontent.com/hilja/twitter-helper/main/twitter-helper.user.js)**
+
+If you don’t have [Tampermonkey](https://www.tampermonkey.net/) yet, install it first. Click the link above, confirm **Install** in Tampermonkey, then reload [X](https://x.com/).
 
 ## Settings
 

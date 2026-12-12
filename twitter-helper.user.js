@@ -22,11 +22,12 @@
 // @grant              GM_download
 // @match              https://x.com/*
 // @match              https://twitter.com/*
-// @version            2026.12.12.2
+// @version            2026.12.12.3
 // @created            2025-03-11 08:11:29
 // @modified           2026-12-12
 // @require            https://cdnjs.cloudflare.com/ajax/libs/jszip/3.7.1/jszip.min.js
-// @downloadURL        https://raw.githubusercontent.com/hilja/twitter-helper/main/index.js
+// @updateURL          https://raw.githubusercontent.com/hilja/twitter-helper/main/twitter-helper.user.js
+// @downloadURL        https://raw.githubusercontent.com/hilja/twitter-helper/main/twitter-helper.user.js
 // ==/UserScript==
 
 // Copyright © 2024 - 2025 ChinaGodMan & molanp,Inc
