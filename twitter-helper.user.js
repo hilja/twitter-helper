@@ -22,7 +22,7 @@
 // @grant              GM_download
 // @match              https://x.com/*
 // @match              https://twitter.com/*
-// @version            2026.12.12.3
+// @version            2026.12.12.4
 // @created            2025-03-11 08:11:29
 // @modified           2026-12-12
 // @require            https://cdnjs.cloudflare.com/ajax/libs/jszip/3.7.1/jszip.min.js
@@ -550,7 +550,10 @@ const TMD = (function () {
             folderInput.placeholder = 'X/Media'
             folderInput.value = await GM_getValue('download_folder', '')
             folderInput.oninput = () => folderInput.setCustomValidity('')
-            $element(folderLabel, 'small', 'display: block; max-width: 500px; margin-top: 4px;', 'Relative to your browser’s downloads folder. In Tampermonkey, set Download Mode to Browser API.')
+            const folderHint = typeof GM_info !== 'undefined' && GM_info.scriptHandler === 'Violentmonkey'
+                ? 'In Violentmonkey, enable “Use browser download API” and grant the requested permission.'
+                : 'In Tampermonkey, set Download Mode to Browser API.'
+            $element(folderLabel, 'small', 'display: block; max-width: 500px; margin-top: 4px;', 'Relative to your browser’s downloads folder. ' + folderHint)
             let filename_label = $element(filename_div, 'label', 'display: block; margin: 10px 15px;', 'File Name Pattern')
             let filename_input = $element(filename_label, 'textarea', 'display: block; min-width: 500px; max-width: 500px; min-height: 100px; font-size: inherit; background: white; color: black;', await GM_getValue('filename', filename))
             let filename_tags = $element(filename_div, 'label', 'display: table; margin: 10px;', `
